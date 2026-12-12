@@ -1,6 +1,6 @@
 """Core hospital coordination domain services shared by REST routes and agent tools."""
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -8,7 +8,7 @@ import re
 import sqlite3
 import uuid
 
-from db import audit, connect, now
+from db import audit, connect, get_ai_enabled, now
 from i18n import get_template, normalize_language
 from privacy import mask_phone, mask_phones_in_text, normalize_phone
 
@@ -89,6 +89,82 @@ class DomainError(Exception):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+
+
+ALLOWED_NOTIFICATION_KINDS = {"LEAVE_NOW", "QUEUE_MOVED", "REPORT_READY", "FOLLOW_UP"}
+
+
+def create_notification(
+    con: sqlite3.Connection,
+    patient_id: str | None,
+    kind: str,
+    title: str,
+    message: str,
+    appointment_id: str | None = None,
+) -> dict:
+    """Persist a mock SMS notification linked to a patient/scheduling event."""
+    clean_kind = (kind or "LEAVE_NOW").strip().upper()
+    if clean_kind not in ALLOWED_NOTIFICATION_KINDS:
+        clean_kind = "LEAVE_NOW"
+    masked = ""
+    if patient_id:
+        prow = con.execute("SELECT phone FROM patients WHERE id=?", (patient_id,)).fetchone()
+        if prow:
+            masked = mask_phone(prow["phone"])
+    notif_id = "NOTIF-" + uuid.uuid4().hex[:8].upper()
+    safe_msg = mask_phones_in_text((message or "").strip())
+    ts = now()
+    con.execute(
+        """INSERT INTO notifications
+           (id, patient_id, kind, title, message, channel, masked_phone, appointment_id, created_at)
+           VALUES (?, ?, ?, ?, ?, 'mock SMS', ?, ?, ?)""",
+        (notif_id, patient_id, clean_kind, title.strip(), safe_msg, masked, appointment_id, ts),
+    )
+    audit(
+        con,
+        "NOTIFICATION",
+        "MOCK_SMS_SENT",
+        notif_id,
+        f"{clean_kind} [mock SMS] {masked or 'PATIENT'}: {safe_msg}",
+    )
+    return {
+        "id": notif_id,
+        "patient_id": patient_id,
+        "kind": clean_kind,
+        "title": title.strip(),
+        "message": safe_msg,
+        "channel": "mock SMS",
+        "masked_phone": masked,
+        "appointment_id": appointment_id,
+        "created_at": ts,
+    }
+
+
+def list_notifications_service(patient_id: str | None = None) -> list[dict]:
+    """Return mock SMS notifications ordered newest first."""
+    with connect() as con:
+        if patient_id:
+            rows = con.execute(
+                "SELECT * FROM notifications WHERE patient_id=? ORDER BY created_at DESC LIMIT 30",
+                (patient_id,),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 30"
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def create_notification_service(
+    patient_id: str | None,
+    kind: str,
+    title: str,
+    message: str,
+    appointment_id: str | None = None,
+) -> dict:
+    """Create a mock SMS notification via explicit event call."""
+    with connect() as con:
+        return create_notification(con, patient_id, kind, title, message, appointment_id=appointment_id)
 
 
 def generate_candidate_slots() -> list[str]:
@@ -394,6 +470,14 @@ def book_appointment_service(
                 appointment_id,
                 f"{doctor} @ {slot} | {leave_check['arrival_window']}",
             )
+            create_notification(
+                con,
+                patient_id,
+                "LEAVE_NOW",
+                f"Confirmed: {department} ({doctor})",
+                f"mock SMS: Booking {appointment_id} confirmed for {slot}. {leave_check['arrival_window']}.",
+                appointment_id=appointment_id,
+            )
             if wheelchair_needed:
                 task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
                 con.execute(
@@ -488,6 +572,14 @@ def reschedule_appointment_service(appointment_id: str, new_slot: str) -> dict:
                 new_id,
                 f"Replaced {appointment_id}; new slot {new_slot}",
             )
+            create_notification(
+                con,
+                row["patient_id"],
+                "QUEUE_MOVED",
+                f"Rescheduled: {row['doctor']}",
+                f"mock SMS: Appointment moved from {appointment_id} to {new_id} at {new_slot}.",
+                appointment_id=new_id,
+            )
         except sqlite3.IntegrityError as exc:
             raise DomainError(
                 409, "New slot unavailable; original appointment is retained."
@@ -500,6 +592,85 @@ def reschedule_appointment_service(appointment_id: str, new_slot: str) -> dict:
         "status": "BOOKED",
         "slot": new_slot,
     }
+
+
+def update_appointment_journey_service(
+    appointment_id: str,
+    action: str,
+    traffic_level: str | None = None,
+) -> dict:
+    """Update patient journey status ('EN_ROUTE' / 'LATE_15M'), adjust queue/ETA, and emit mock SMS."""
+    act = (action or "").strip().upper()
+    if act not in {"EN_ROUTE", "LATE_15M"}:
+        raise DomainError(400, "Journey action must be EN_ROUTE or LATE_15M.")
+    clean_traffic = (traffic_level or "").strip().lower()
+    if clean_traffic not in {"light", "moderate", "heavy"}:
+        clean_traffic = None
+
+    with connect() as con:
+        row = con.execute(
+            "SELECT * FROM appointments WHERE id=? AND status='BOOKED'",
+            (appointment_id,),
+        ).fetchone()
+        if not row:
+            raise DomainError(404, "Active appointment not found.")
+        ts = now()
+        next_traffic = clean_traffic or row["traffic_level"] or "moderate"
+        next_reason = row["reroute_reason"]
+        next_window = row["arrival_window"]
+
+        if act == "EN_ROUTE":
+            con.execute(
+                """UPDATE appointments
+                   SET journey_status='EN_ROUTE', traffic_level=?, updated_at=?
+                   WHERE id=?""",
+                (next_traffic, ts, appointment_id),
+            )
+            audit(
+                con,
+                "PATIENT",
+                "JOURNEY_EN_ROUTE",
+                appointment_id,
+                f"Patient on the way ({row['doctor']} @ {row['slot']}, traffic={next_traffic})",
+            )
+            create_notification(
+                con,
+                row["patient_id"],
+                "LEAVE_NOW",
+                f"On the way: {row['doctor']}",
+                f"mock SMS: We noted you are on your way for {row['slot']}. Proceed to {row['department']} check-in.",
+                appointment_id=appointment_id,
+            )
+        else:
+            next_reason = "Running 15m late — queue position shifted +15 mins"
+            next_window = f"{row['arrival_window'] or ''} (+15m late shift)".strip()
+            con.execute(
+                """UPDATE appointments
+                   SET journey_status='LATE_15M', traffic_level=?, reroute_reason=?,
+                       arrival_window=?, updated_at=?
+                   WHERE id=?""",
+                (next_traffic, next_reason, next_window, ts, appointment_id),
+            )
+            audit(
+                con,
+                "PATIENT",
+                "JOURNEY_LATE_15M",
+                appointment_id,
+                f"Queue updated for 15m delay ({row['doctor']} @ {row['slot']})",
+            )
+            create_notification(
+                con,
+                row["patient_id"],
+                "QUEUE_MOVED",
+                f"Queue updated (+15m): {row['doctor']}",
+                f"mock SMS: Your queue slot with {row['doctor']} was adjusted for a 15-minute delay.",
+                appointment_id=appointment_id,
+            )
+
+        updated = dict(con.execute("SELECT * FROM appointments WHERE id=?", (appointment_id,)).fetchone())
+    updated["fasting_required"] = bool(updated.get("fasting_required"))
+    updated["wheelchair_needed"] = bool(updated.get("wheelchair_needed"))
+    return updated
 
 
 def create_task_service(
@@ -560,15 +731,141 @@ def update_task_service(
     return {"task_id": task_id, "status": status}
 
 
+def route_or_escalate_task_service(task_id: str, mode: str = "BACKUP") -> dict:
+    """Nurse escalation workflow: busy nurse -> Backup Nurse -> Nursing Supervisor."""
+    act = (mode or "BACKUP").strip().upper()
+    if act not in {"BACKUP", "ESCALATE"}:
+        raise DomainError(400, "Mode must be BACKUP or ESCALATE.")
+
+    with connect() as con:
+        row = con.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise DomainError(404, "Task not found")
+        if row["status"] == "RESOLVED":
+            raise DomainError(400, "Resolved tasks cannot be escalated.")
+
+        cur_tier = int(row["escalation_tier"] or 0)
+        prev_role = row["assigned_role"] or "Primary Nurse"
+
+        if act == "BACKUP":
+            if cur_tier == 0:
+                next_tier = 1
+                next_role = "Backup Nurse"
+                next_owner = "Backup Nurse"
+            else:
+                next_tier = 2
+                next_role = "Nursing Supervisor"
+                next_owner = "Nursing Supervisor"
+            action_name = "TASK_ROUTED_BACKUP"
+        else:
+            next_tier = 2
+            next_role = "Nursing Supervisor"
+            next_owner = "Nursing Supervisor"
+            action_name = "TASK_ESCALATED"
+
+        ts = now()
+        con.execute(
+            """UPDATE tasks
+               SET assigned_role=?, owner=?, escalation_tier=?, updated_at=?
+               WHERE id=?""",
+            (next_role, next_owner, next_tier, ts, task_id),
+        )
+        audit(
+            con,
+            "NURSE",
+            action_name,
+            task_id,
+            f"{prev_role} -> {next_role} (tier {cur_tier} -> {next_tier})",
+        )
+    return {
+        "task_id": task_id,
+        "assigned_role": next_role,
+        "owner": next_owner,
+        "escalation_tier": next_tier,
+        "status": row["status"],
+    }
+
+
+HEARTBEAT_MISSING_AFTER_SECONDS = 10.0
+
+
+def apply_node_heartbeat_staleness(node: dict, now_dt: datetime | None = None) -> dict:
+    """Compute last_seen, mark MISSING after 10s without heartbeat, and strip fake latency."""
+    item = dict(node)
+    item["fasting_restricted"] = bool(item.get("fasting_restricted"))
+    try:
+        item["pending_queue"] = json.loads(item.pop("pending_queue_json", "[]") or "[]")
+    except json.JSONDecodeError:
+        item["pending_queue"] = []
+
+    last_seen = item.get("last_heartbeat_at") or item.get("updated_at")
+    item["last_seen"] = last_seen
+    mode = (item.get("transport_mode") or "SIMULATED").upper()
+    item["transport_mode"] = mode
+
+    # Never report fake latency when not backed by a real serial heartbeat.
+    if mode != "SERIAL":
+        item["ack_latency_ms"] = None
+
+    age_sec = 0.0
+    if last_seen:
+        try:
+            seen_dt = datetime.fromisoformat(last_seen)
+            if seen_dt.tzinfo is None:
+                seen_dt = seen_dt.replace(tzinfo=timezone.utc)
+            ref_dt = now_dt or datetime.now(timezone.utc)
+            age_sec = max(0.0, (ref_dt - seen_dt).total_seconds())
+        except ValueError:
+            age_sec = 0.0
+    item["seconds_since_seen"] = round(age_sec, 1)
+
+    if item.get("gateway_status") == "OFFLINE" or item.get("heartbeat_status") == "OFFLINE":
+        item["heartbeat_status"] = "OFFLINE"
+        item["is_missing"] = False
+    elif age_sec > HEARTBEAT_MISSING_AFTER_SECONDS:
+        item["heartbeat_status"] = "MISSING"
+        item["is_missing"] = True
+    else:
+        item["heartbeat_status"] = "ONLINE"
+        item["is_missing"] = False
+    return item
+
+
+def get_gateway_status_service() -> dict:
+    """Return SERIAL (port + real latency) only when a real serial heartbeat exists, else SIMULATED."""
+    with connect() as con:
+        row = con.execute("SELECT * FROM gateway_state WHERE id=1").fetchone()
+    if row and (row["mode"] or "").upper() == "SERIAL" and row["port"] and row["last_heartbeat_ms"] is not None:
+        return {
+            "mode": "SERIAL",
+            "port": row["port"],
+            "last_heartbeat_ms": int(row["last_heartbeat_ms"]),
+            "last_heartbeat_at": row["last_heartbeat_at"],
+        }
+    return {
+        "mode": "SIMULATED",
+        "port": None,
+        "last_heartbeat_ms": None,
+        "last_heartbeat_at": None,
+    }
+
+
 def record_device_event_service(
     event_id: str,
     device_id: str,
     request_type: str,
     payload: dict,
-    ack_latency_ms: int = 24,
+    ack_latency_ms: int | None = None,
 ) -> dict:
     """Persist hardware event idempotently, enforce fasting water routing, and update node status."""
     ts = now()
+    serial_port = payload.get("serial_port") if isinstance(payload, dict) else None
+    transport_mode = (
+        "SERIAL"
+        if (isinstance(payload, dict) and str(payload.get("transport_mode", "")).upper() == "SERIAL" and ack_latency_ms is not None)
+        else "SIMULATED"
+    )
+    stored_latency = int(ack_latency_ms) if transport_mode == "SERIAL" and ack_latency_ms is not None else None
     with connect() as con:
         cur = con.execute(
             "INSERT OR IGNORE INTO device_events (event_id, device_id, request_type, payload, status, received_at) "
@@ -584,10 +881,11 @@ def record_device_event_service(
         )
         con.execute(
             """UPDATE hardware_nodes
-               SET last_request_id=?, ack_latency_ms=?, heartbeat_status='ONLINE',
-                   gateway_status='ONLINE', updated_at=?
+               SET last_request_id=?, ack_latency_ms=?, transport_mode=?, serial_port=?,
+                   heartbeat_status='ONLINE', gateway_status='ONLINE',
+                   last_heartbeat_at=?, updated_at=?
                WHERE device_id=?""",
-            (event_id, ack_latency_ms, ts, device_id),
+            (event_id, stored_latency, transport_mode, serial_port, ts, ts, device_id),
         )
         routed_role = None
         task_id = None
@@ -599,9 +897,10 @@ def record_device_event_service(
                     f"[ROUTED TO NURSE - FASTING RESTRICTED] {request_type} request from {device_id} "
                     f"({event_id}) — held for nurse clearance instead of Attendant."
                 )
-            elif req_upper == "NURSE_CALL":
+            elif req_upper in {"NURSE_CALL", "DISCOMFORT"}:
                 routed_role = "Nurse"
-                desc = f"[NURSE CALL] {device_id} ({event_id}) requires nursing bedside review."
+                tag = "[NURSE CALL]" if req_upper == "NURSE_CALL" else "[PATIENT DISCOMFORT]"
+                desc = f"{tag} {device_id} ({event_id}) requires nursing bedside review."
             else:
                 routed_role = "Attendant"
                 desc = f"{request_type} request from {device_id} ({event_id})"
@@ -609,24 +908,28 @@ def record_device_event_service(
             task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
             con.execute(
                 """INSERT INTO tasks
-                   (id, patient_id, kind, description, status, owner, resolution, assigned_role, created_at, updated_at)
-                   VALUES (?, NULL, 'DEVICE_REQUEST', ?, 'OPEN', NULL, NULL, ?, ?, ?)""",
-                (task_id, desc, routed_role, ts, ts),
+                   (id, patient_id, kind, description, status, owner, resolution, assigned_role,
+                    device_id, event_id, created_at, updated_at)
+                   VALUES (?, NULL, 'DEVICE_REQUEST', ?, 'OPEN', NULL, NULL, ?, ?, ?, ?, ?)""",
+                (task_id, desc, routed_role, device_id, event_id, ts, ts),
             )
+            lat_note = f", ack={stored_latency}ms" if stored_latency is not None else ", mode=SIMULATED"
             audit(
                 con,
                 "DEVICE",
                 "DEVICE_EVENT_RECEIVED",
                 event_id,
-                f"{device_id} {request_type} -> {routed_role} ({task_id}, ack={ack_latency_ms}ms)",
+                f"{device_id} {request_type} -> {routed_role} ({task_id}{lat_note})",
             )
     return {
         "event_id": event_id,
+        "device_id": device_id,
         "accepted": True,
         "duplicate": not inserted,
         "routed_role": routed_role,
+        "fasting_restricted": is_fasting,
         "task_id": task_id,
-        "ack_latency_ms": ack_latency_ms,
+        "ack_latency_ms": stored_latency,
     }
 
 
@@ -685,6 +988,12 @@ def get_dashboard_service() -> dict:
                    ORDER BY w.priority DESC, w.created_at ASC"""
             )
         ]
+        raw_notifications = [
+            dict(r)
+            for r in con.execute(
+                "SELECT * FROM notifications ORDER BY created_at DESC LIMIT 30"
+            )
+        ]
 
     tasks = []
     for t in raw_tasks:
@@ -706,12 +1015,8 @@ def get_dashboard_service() -> dict:
         ev["details"] = mask_phones_in_text(ev["details"])
         events.append(ev)
 
-    for node in hardware_nodes:
-        node["fasting_restricted"] = bool(node.get("fasting_restricted"))
-        try:
-            node["pending_queue"] = json.loads(node.pop("pending_queue_json", "[]") or "[]")
-        except json.JSONDecodeError:
-            node["pending_queue"] = []
+    now_dt = datetime.now(timezone.utc)
+    processed_nodes = [apply_node_heartbeat_staleness(node, now_dt=now_dt) for node in hardware_nodes]
 
     waitlist = []
     for w in raw_waitlist:
@@ -724,7 +1029,10 @@ def get_dashboard_service() -> dict:
         "tasks": tasks,
         "appointments": appointments,
         "audit": events,
-        "hardware_nodes": hardware_nodes,
+        "hardware_nodes": processed_nodes,
         "doctor_statuses": doctor_statuses,
         "waitlist": waitlist,
+        "notifications": raw_notifications,
+        "gateway_status": get_gateway_status_service(),
+        "ai_enabled": get_ai_enabled(),
     }

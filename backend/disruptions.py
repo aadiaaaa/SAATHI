@@ -4,17 +4,19 @@ from datetime import datetime, timedelta
 import sqlite3
 import uuid
 
-from db import audit, connect, now
+from db import audit, connect, now, set_ai_enabled
 from domain import (
     DEPARTMENT_DOCTORS,
     DOCTOR_TO_DEPARTMENT,
     DomainError,
     book_appointment_service,
     compute_leave_home_check,
+    create_notification,
     create_task_service,
     generate_candidate_slots,
     register_patient_service,
 )
+from llm import reset_circuit_breaker
 
 
 def join_waitlist_service(
@@ -212,6 +214,14 @@ def simulate_doctor_delay_service(
                     new_id,
                     f"Replaced {apt['id']} ({doctor} @ {apt['slot']}) -> {chosen_doc} @ {chosen_slot}; reason: {reason}",
                 )
+                create_notification(
+                    con,
+                    apt["patient_id"],
+                    "QUEUE_MOVED",
+                    f"Rerouted to {chosen_doc}",
+                    f"mock SMS: {reroute_reason}. {leave_check['arrival_window']}.",
+                    appointment_id=new_id,
+                )
                 rerouted.append(
                     {
                         "old_appointment_id": apt["id"],
@@ -396,6 +406,14 @@ def simulate_waitlist_sniper_service(
                 new_id,
                 reason_text + (f" | Skipped: {'; '.join(skipped_reasons)}" if skipped_reasons else ""),
             )
+            create_notification(
+                con,
+                winner["patient_id"],
+                "LEAVE_NOW",
+                f"Waitlist slot confirmed: {target['doctor']}",
+                f"mock SMS: Opened slot {target['slot']} assigned to you. {leave_check['arrival_window']}.",
+                appointment_id=new_id,
+            )
         except sqlite3.IntegrityError as exc:
             raise DomainError(409, "Slot contention while assigning waitlist candidate; rolled back.") from exc
 
@@ -505,6 +523,22 @@ def simulate_lab_boomerang_service(
                     (report_id, apt["patient_id"], new_id, test_name, expected_ready_iso, reason, ts),
                 )
                 audit(con, "DISRUPTION_ENGINE", "LAB_BOOMERANG_RESCHEDULED", new_id, reason)
+                create_notification(
+                    con,
+                    apt["patient_id"],
+                    "REPORT_READY",
+                    f"Lab ETA updated: {test_name}",
+                    f"mock SMS: {test_name} report expected {expected_ready_iso}. Follow-up moved to {next_valid_slot}.",
+                    appointment_id=new_id,
+                )
+                create_notification(
+                    con,
+                    apt["patient_id"],
+                    "FOLLOW_UP",
+                    f"Follow-up rescheduled: {apt['doctor']}",
+                    f"mock SMS: Please attend follow-up with {apt['doctor']} at {next_valid_slot} once report is ready.",
+                    appointment_id=new_id,
+                )
                 return {
                     "report_id": report_id,
                     "outcome": "RESCHEDULED",
@@ -555,8 +589,85 @@ def simulate_lab_boomerang_service(
 
 
 def reset_disruptions_service() -> dict:
-    """Clear active doctor delay overrides so demos can be re-run cleanly."""
+    """Clear active doctor delay overrides and refresh simulated hardware heartbeats cleanly."""
+    ts = now()
     with connect() as con:
         con.execute("DELETE FROM doctor_status")
+        con.execute(
+            """UPDATE hardware_nodes
+               SET gateway_status='ONLINE', heartbeat_status='ONLINE',
+                   transport_mode='SIMULATED', serial_port=NULL, ack_latency_ms=NULL,
+                   last_heartbeat_at=?, updated_at=?""",
+            (ts, ts),
+        )
+        con.execute(
+            "UPDATE gateway_state SET mode='SIMULATED', port=NULL, last_heartbeat_ms=NULL, last_heartbeat_at=NULL WHERE id=1"
+        )
         audit(con, "STAFF", "DISRUPTIONS_RESET", "ALL_DOCTORS", "Cleared doctor delay/unavailable flags")
     return {"reset": True}
+
+
+def seed_clean_demo_service() -> dict:
+    """Reset transactional state and restore a clean deterministic baseline demo seed."""
+    ts = now()
+    set_ai_enabled(True)
+    reset_circuit_breaker()
+    with connect() as con:
+        for tbl in (
+            "turns",
+            "sessions",
+            "notifications",
+            "lab_reports",
+            "waitlist",
+            "appointments",
+            "tasks",
+            "device_events",
+            "doctor_status",
+        ):
+            con.execute(f"DELETE FROM {tbl}")
+        con.execute("DELETE FROM patients")
+        con.execute(
+            "UPDATE gateway_state SET mode='SIMULATED', port=NULL, last_heartbeat_ms=NULL, last_heartbeat_at=NULL WHERE id=1"
+        )
+        con.execute("DELETE FROM hardware_nodes")
+        for idx, bed_id in enumerate(("BED-01", "BED-02", "BED-03", "BED-04"), start=1):
+            con.execute(
+                """INSERT INTO hardware_nodes
+                   (device_id, node_type, bed_label, gateway_status, heartbeat_status,
+                    transport_mode, serial_port, ack_latency_ms, fasting_restricted,
+                    last_request_id, pending_queue_json, last_heartbeat_at, updated_at)
+                   VALUES (?, 'Adaptive Patient Controller + Local Ward Gateway', ?, 'ONLINE', 'ONLINE',
+                           'SIMULATED', NULL, NULL, ?, NULL, '[]', ?, ?)""",
+                (bed_id, f"Ward A · Bed 0{idx}", 1 if bed_id == "BED-04" else 0, ts, ts),
+            )
+
+    p1 = register_patient_service("Ananya Sharma", "9800102088", "1993-04-12", "English")
+    p2 = register_patient_service("Ramesh Kumar", "9800102041", "1978-09-21", "Hindi")
+    slots_meera = generate_candidate_slots()
+    b1 = book_appointment_service(
+        p1["patient_id"], "Cardiology", "Dr. Meera Rao", slots_meera[0], "15-30 mins", True, False
+    )
+    b2 = book_appointment_service(
+        p2["patient_id"], "General Medicine", "Dr. Kavya Menon", slots_meera[1], "30-45 mins", False, True
+    )
+    with connect() as con:
+        create_notification(
+            con,
+            p1["patient_id"],
+            "FOLLOW_UP",
+            "Follow-up prep reminder",
+            "mock SMS: Fasting check flagged for Cardiology follow-up. Confirm exact fasting instructions with staff.",
+            appointment_id=b1["appointment_id"],
+        )
+        audit(
+            con,
+            "DEMO",
+            "DEMO_CLEAN_SEED_RESET",
+            "SEED",
+            f"Reset to clean deterministic seed: {p1['patient_id']}, {p2['patient_id']}, {b1['appointment_id']}, {b2['appointment_id']}",
+        )
+    return {
+        "seeded": True,
+        "patients": [p1["patient_id"], p2["patient_id"]],
+        "appointments": [b1["appointment_id"], b2["appointment_id"]],
+    }

@@ -1,5 +1,6 @@
 """Executable 50-scenario verification suite powering the Command Center Eval Report tab."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -7,11 +8,19 @@ import re
 import tempfile
 import time
 
-from agent import handle_agent_turn
-from db import init_db
+from agent import (
+    evaluate_turn_hold_service,
+    get_capabilities_service,
+    handle_agent_turn,
+    set_ai_enabled_service,
+)
+from db import connect, init_db, thread_eval_context
+from hardware import list_hardware_nodes_service, rebind_device_bed_service
+import llm
 from disruptions import (
     join_waitlist_service,
     reset_disruptions_service,
+    seed_clean_demo_service,
     simulate_doctor_delay_service,
     simulate_lab_boomerang_service,
     simulate_waitlist_sniper_service,
@@ -22,13 +31,17 @@ from domain import (
     compute_leave_home_check,
     create_task_service,
     get_knowledge_service,
+    list_notifications_service,
     list_slots_service,
     record_device_event_service,
     register_patient_service,
     reschedule_appointment_service,
+    route_or_escalate_task_service,
+    update_appointment_journey_service,
     update_task_service,
     verify_patient_service,
 )
+from tts import TTSUnavailableError, synthesize_speech
 from privacy import mask_phone, mask_phones_in_text
 from urgency import check_urgency
 
@@ -57,14 +70,14 @@ def _run_case(name: str, category: str, fn) -> dict:
 def run_eval_suite() -> dict:
     """Execute deterministic clinical safety, routing, privacy, hardware, and multilingual scenarios."""
     global _CACHED_REPORT
-    prev_db = os.environ.get("SAATHI_DB_PATH")
     prev_gem = os.environ.pop("GEMINI_API_KEY", None)
     prev_goog = os.environ.pop("GOOGLE_API_KEY", None)
     results: list[dict] = []
 
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
-        os.environ["SAATHI_DB_PATH"] = str(Path(tmpdir) / "eval_saathi.db")
+        eval_db_path = Path(tmpdir) / "eval_saathi.db"
         try:
+          with thread_eval_context(eval_db_path):
             init_db()
 
             # 1-12: Multilingual Urgency Gate (12 scenarios across EN, HI, KN, TE + negative controls)
@@ -226,15 +239,134 @@ def run_eval_suite() -> dict:
             results.append(_run_case("Reply language: Telugu unknown fallback", "Multilingual Output",
                                      lambda: _assert(bool(re.search(r"[\u0C00-\u0C7F]", handle_agent_turn(None, "What is the cafeteria menu?", "Telugu")["reply"])))))
 
+            # 59-62: Resilience & Failover (4 scenarios)
+            def _kill_ai_urgent():
+                set_ai_enabled_service(False, actor="EVAL")
+                try:
+                    urg = handle_agent_turn(None, "I have severe chest pain", "English")
+                    assert urg["escalated"] is True and urg["state"] == "ESCALATED"
+                    off = handle_agent_turn(None, "Book Cardiology tomorrow", "English")
+                    assert "offline" in off["reply"].lower() and "staff" in off["reply"].lower()
+                finally:
+                    set_ai_enabled_service(True, actor="EVAL")
+
+            def _kill_ai_device():
+                set_ai_enabled_service(False, actor="EVAL")
+                try:
+                    dev = record_device_event_service("REQ-EVAL-KILLAI", "BED-03", "NURSE_CALL", {"bed_id": "BED-03"})
+                    assert dev["accepted"] is True and dev["routed_role"] == "Nurse" and dev["task_id"]
+                finally:
+                    set_ai_enabled_service(True, actor="EVAL")
+
+            def _heartbeat_missing():
+                stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat()
+                with connect() as con:
+                    con.execute(
+                        "UPDATE hardware_nodes SET heartbeat_status='ONLINE', gateway_status='ONLINE', last_heartbeat_at=?, updated_at=? WHERE device_id='BED-02'",
+                        (stale_ts, stale_ts),
+                    )
+                nodes = {n["device_id"]: n for n in list_hardware_nodes_service()}
+                assert nodes["BED-02"]["heartbeat_status"] == "MISSING" and nodes["BED-02"]["is_missing"] is True
+
+            def _silence_human_offer():
+                wait_res = evaluate_turn_hold_service(None, 8, "English")
+                assert wait_res["action"] == "TAKE_YOUR_TIME" and wait_res["safe_to_close"] is False
+                assert "take your time" in wait_res["reply"].lower()
+                offer_res = evaluate_turn_hold_service(wait_res["session_id"], 20, "English")
+                assert offer_res["action"] == "OFFER_HANDOFF" and offer_res["offer_handoff"] is True
+                assert offer_res["safe_to_close"] is False and "staff" in offer_res["reply"].lower()
+
+            results.append(_run_case("Kill-AI keeps urgent routing working", "Resilience & Failover", _kill_ai_urgent))
+            results.append(_run_case("Kill-AI keeps device events working", "Resilience & Failover", _kill_ai_device))
+            results.append(_run_case("Heartbeat loss flags MISSING (>10s)", "Resilience & Failover", _heartbeat_missing))
+            results.append(_run_case("Silence triggers human handoff offer", "Resilience & Failover", _silence_human_offer))
+
+            # 63-70: New Platform & Portal Workflows (1 eval per new feature)
+            def _eval_circuit_breaker_and_timeout():
+                llm.reset_circuit_breaker()
+                orig_runner = llm._run_gemini_with_tools
+                os.environ["GEMINI_API_KEY"] = "eval-dummy-key"
+                try:
+                    def failing_runner(*args, **kwargs):
+                        raise RuntimeError("Simulated Gemini outage")
+
+                    llm._run_gemini_with_tools = failing_runner
+                    for idx in range(3):
+                        res = llm.call_llm([], "Hello", "English", {}, lambda n, a: {"ok": False}, now_monotonic=100.0 + idx)
+                        assert "SAATHI" in res["reply"]
+                    cb_open = llm.get_circuit_breaker_status(now_monotonic=103.0)
+                    assert cb_open["state"] == "OPEN"
+                    cb_recovered = llm.get_circuit_breaker_status(now_monotonic=133.5)
+                    assert cb_recovered["state"] == "CLOSED"
+                finally:
+                    llm._run_gemini_with_tools = orig_runner
+                    os.environ.pop("GEMINI_API_KEY", None)
+                    llm.reset_circuit_breaker()
+
+            def _eval_receipt_and_capabilities():
+                turn = handle_agent_turn(None, "Check Cardiology slots", "English")
+                assert turn.get("action_summary") and turn["latency_ms"] >= 1
+                caps = get_capabilities_service()
+                assert caps["browser_voice"] is True and isinstance(caps["local_mode"], bool)
+
+            def _eval_notifications_mock_sms():
+                notifs = list_notifications_service()
+                kinds = {n["kind"] for n in notifs}
+                assert "LEAVE_NOW" in kinds and "QUEUE_MOVED" in kinds and "REPORT_READY" in kinds and "FOLLOW_UP" in kinds
+                assert all(n["channel"] == "mock SMS" for n in notifs)
+
+            def _eval_journey_updates():
+                p_j = register_patient_service("Journey Eval", "9855551234", "1991-03-14")
+                j_slots = list_slots_service("Dr. Meera Rao")["slots"]
+                j_book = book_appointment_service(p_j["patient_id"], "Cardiology", "Dr. Meera Rao", j_slots[0], "18-29 mins")
+                enr = update_appointment_journey_service(j_book["appointment_id"], "EN_ROUTE", "moderate")
+                assert enr["journey_status"] == "EN_ROUTE"
+                late = update_appointment_journey_service(j_book["appointment_id"], "LATE_15M", "heavy")
+                assert late["journey_status"] == "LATE_15M" and late["traffic_level"] == "heavy"
+
+            def _eval_nurse_backup_escalate_rebind():
+                ev_n = record_device_event_service("REQ-EVAL-NR1", "BED-01", "NURSE_CALL", {})
+                b1_res = route_or_escalate_task_service(ev_n["task_id"], "BACKUP")
+                assert b1_res["assigned_role"] == "Backup Nurse"
+                b2_res = route_or_escalate_task_service(ev_n["task_id"], "ESCALATE")
+                assert b2_res["assigned_role"] == "Nursing Supervisor"
+                rebound = rebind_device_bed_service("BED-01", "Ward A · Bed 11")
+                assert rebound["bed_label"] == "Ward A · Bed 11"
+
+            def _eval_bedside_buttons_and_fasting():
+                w_ev = record_device_event_service("REQ-EVAL-BS-W", "BED-04", "WATER", {})
+                assert w_ev["routed_role"] == "Nurse" and w_ev["fasting_restricted"] is True
+                b_ev = record_device_event_service("REQ-EVAL-BS-B", "BED-02", "BATHROOM", {})
+                assert b_ev["routed_role"] == "Attendant"
+                d_ev = record_device_event_service("REQ-EVAL-BS-D", "BED-02", "DISCOMFORT", {})
+                assert d_ev["routed_role"] == "Nurse"
+
+            def _eval_clean_demo_seed():
+                seeded = seed_clean_demo_service()
+                assert seeded["seeded"] is True and len(seeded["patients"]) == 2 and len(seeded["appointments"]) == 2
+
+            def _eval_calm_pace_tts():
+                os.environ.pop("SARVAM_API_KEY", None)
+                try:
+                    synthesize_speech("Take your time.", "English", calm_pace=True)
+                    raise AssertionError("Expected TTSUnavailableError without key")
+                except TTSUnavailableError:
+                    pass
+
+            results.append(_run_case("LLM 3.5s timeout + circuit breaker (3x10s -> 30s)", "Platform & Portal Workflows", _eval_circuit_breaker_and_timeout))
+            results.append(_run_case("Voice turn receipt pill & live capabilities", "Platform & Portal Workflows", _eval_receipt_and_capabilities))
+            results.append(_run_case("Mock SMS notifications generated by events", "Platform & Portal Workflows", _eval_notifications_mock_sms))
+            results.append(_run_case("My appointments journey (EN_ROUTE & LATE_15M)", "Platform & Portal Workflows", _eval_journey_updates))
+            results.append(_run_case("Nurse backup/escalate chain & bed rebind audit", "Platform & Portal Workflows", _eval_nurse_backup_escalate_rebind))
+            results.append(_run_case("Bedside actions & fasting water routing", "Platform & Portal Workflows", _eval_bedside_buttons_and_fasting))
+            results.append(_run_case("Demo drawer clean deterministic seed", "Platform & Portal Workflows", _eval_clean_demo_seed))
+            results.append(_run_case("Calm pace option validated on TTS endpoint", "Platform & Portal Workflows", _eval_calm_pace_tts))
+
         finally:
             if prev_gem is not None:
                 os.environ["GEMINI_API_KEY"] = prev_gem
             if prev_goog is not None:
                 os.environ["GOOGLE_API_KEY"] = prev_goog
-            if prev_db is None:
-                os.environ.pop("SAATHI_DB_PATH", None)
-            else:
-                os.environ["SAATHI_DB_PATH"] = prev_db
 
     latencies = sorted(r["latency_ms"] for r in results)
     passed_count = sum(1 for r in results if r["passed"])

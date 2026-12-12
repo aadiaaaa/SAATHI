@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start:all": "node ../start.mjs"
   },
   "dependencies": {
     "@vitejs/plugin-react": "6.3.1",

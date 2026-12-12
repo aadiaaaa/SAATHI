@@ -340,15 +340,15 @@ def test_onevisit_disruption_engine_and_leave_home_check(client):
     assert lb["new_slot"] >= lb["expected_ready_at"]
 
 
-def test_eval_report_runs_58_scenarios(client):
+def test_eval_report_runs_70_scenarios(client):
     tc, _ = client
     res = tc.get("/eval/report")
     assert res.status_code == 200
     body = res.json()
-    assert body["total"] == 58
-    assert body["passed"] == 58
+    assert body["total"] == 70
+    assert body["passed"] == 70
     assert body["pass_rate"] == 100.0
-    assert len(body["scenarios"]) == 58
+    assert len(body["scenarios"]) == 70
 
 
 def test_tts_sarvam_and_fallback_and_multilingual_turn_replies(client, monkeypatch):
@@ -470,3 +470,205 @@ def test_full_booking_and_tts_in_each_language(
     assert r_tts.json()["language_code"] == lang_code
     assert r_tts.json()["audio_base64"] == "UklGRg=="
     assert seen_codes == [lang_code]
+
+
+def test_kill_ai_gateway_heartbeat_missing_and_turn_hold(client, monkeypatch):
+    tc, db_file = client
+    from datetime import datetime, timedelta, timezone
+
+    # Default gateway status must be SIMULATED with no fake latency
+    gw0 = tc.get("/gateway/status").json()
+    assert gw0["mode"] == "SIMULATED"
+    assert gw0["port"] is None
+    assert gw0["last_heartbeat_ms"] is None
+
+    # Real serial heartbeat updates gateway status with real port & latency
+    hb = tc.post(
+        "/gateway/heartbeat",
+        json={"device_id": "BED-01", "port": "COM4", "latency_ms": 14, "mode": "SERIAL"},
+    )
+    assert hb.status_code == 200
+    assert hb.json()["mode"] == "SERIAL"
+    assert hb.json()["port"] == "COM4"
+    assert hb.json()["last_heartbeat_ms"] == 14
+
+    # Node stale >10s marks MISSING
+    stale_ts = (datetime.now(timezone.utc) - timedelta(seconds=15)).isoformat()
+    con = sqlite3.connect(db_file)
+    con.execute(
+        "UPDATE hardware_nodes SET last_heartbeat_at=?, updated_at=? WHERE device_id='BED-02'",
+        (stale_ts, stale_ts),
+    )
+    con.commit()
+    con.close()
+    nodes = {n["device_id"]: n for n in tc.get("/hardware/nodes").json()}
+    assert nodes["BED-02"]["heartbeat_status"] == "MISSING"
+    assert nodes["BED-02"]["is_missing"] is True
+
+    # Kill-AI toggle keeps LLM never called, routes non-urgent to staff, keeps urgency & device events working
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("LLM must never run when AI_ENABLED is false")
+
+    monkeypatch.setattr(llm, "call_llm", fail_if_called)
+    assert tc.post("/admin/ai", json={"enabled": False}).json()["ai_enabled"] is False
+    try:
+        off_turn = tc.post("/agent/turn", json={"text": "What slots are open?", "language": "Hindi"}).json()
+        assert off_turn["escalated"] is True
+        assert "ऑफ़लाइन" in off_turn["reply"]
+
+        urg_turn = tc.post("/agent/turn", json={"text": "severe chest pain", "language": "English"}).json()
+        assert urg_turn["escalated"] is True
+        assert urg_turn["state"] == "ESCALATED"
+
+        dev_ev = tc.post(
+            "/device-events",
+            json={"event_id": "REQ-KILLAI-1", "device_id": "BED-03", "request_type": "NURSE_CALL", "payload": {}},
+        ).json()
+        assert dev_ev["accepted"] is True
+        assert dev_ev["routed_role"] == "Nurse"
+    finally:
+        assert tc.post("/admin/ai", json={"enabled": True}).json()["ai_enabled"] is True
+
+    # Silence turn-hold: 8s -> "Take your time", 20s -> human handoff offer (never safe/done)
+    w8 = tc.post("/agent/turn-hold", json={"silent_seconds": 8, "language": "Kannada"}).json()
+    assert w8["action"] == "TAKE_YOUR_TIME"
+    assert w8["safe_to_close"] is False
+    assert "ಸಮಯ" in w8["reply"]
+
+    w20 = tc.post("/agent/turn-hold", json={"session_id": w8["session_id"], "silent_seconds": 20, "language": "Telugu"}).json()
+    assert w20["action"] == "OFFER_HANDOFF"
+    assert w20["offer_handoff"] is True
+    assert w20["safe_to_close"] is False
+    assert "సిబ్బంది" in w20["reply"]
+
+
+def test_new_platform_features_timeout_breaker_stt_notifications_nurse_bedside_demo(client, monkeypatch):
+    tc, _ = client
+    import time as pytime
+    import tts as tts_mod
+
+    # 1. LLM 3.5s timeout -> falls back to local deterministic agent, and 3 failures in 10s trip circuit breaker
+    llm.reset_circuit_breaker()
+    monkeypatch.setenv("GEMINI_API_KEY", "dummy-key")
+    monkeypatch.setenv("SAATHI_LLM_TIMEOUT_SEC", "0.05")
+
+    def slow_runner(*args, **kwargs):
+        pytime.sleep(0.2)
+        return {"reply": "Late", "tool_calls": [], "escalated": False}
+
+    monkeypatch.setattr(llm, "_run_gemini_with_tools", slow_runner)
+    r_to = tc.post("/agent/turn", json={"text": "Check Cardiology slots", "language": "English"}).json()
+    assert "Dr. Meera Rao" in r_to["reply"]
+    assert r_to["action_summary"]
+
+    # Two more failures trip circuit breaker
+    tc.post("/agent/turn", json={"text": "Hello", "language": "English"})
+    tc.post("/agent/turn", json={"text": "Hello", "language": "English"})
+    caps = tc.get("/capabilities").json()
+    assert caps["circuit_breaker"]["state"] == "OPEN"
+    assert caps["local_mode"] is True
+    llm.reset_circuit_breaker()
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    # 2. Calm pace TTS + Sarvam STT
+    captured = {}
+
+    class FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"audios": ["UklGRg=="], "transcript": "Check Cardiology slots"}
+
+    def fake_post(url, headers=None, json=None, files=None, data=None, timeout=None):
+        captured["url"] = url
+        captured["json"] = json
+        captured["data"] = data
+        return FakeResp()
+
+    monkeypatch.setenv("SARVAM_API_KEY", "test-key")
+    monkeypatch.setattr(tts_mod.httpx, "post", fake_post)
+    tts_res = tc.post("/api/voice/tts", json={"text": "Take your time.", "language": "English", "calm_pace": True}).json()
+    assert tts_res["pace"] == 0.8
+    assert captured["json"]["pace"] == 0.8
+    stt_res = tc.post("/api/voice/stt", json={"audio_base64": "UklGRg==", "language": "Hindi"}).json()
+    assert stt_res["transcript"] == "Check Cardiology slots"
+    assert stt_res["language_code"] == "hi-IN"
+
+    # 3. Clean demo seed + My appointments journey + Mock SMS notifications
+    seed = tc.post("/demo/seed").json()
+    assert seed["seeded"] is True
+    apt_id = seed["appointments"][0]
+    enr = tc.patch(f"/appointments/{apt_id}/journey", json={"action": "EN_ROUTE", "traffic_level": "heavy"}).json()
+    assert enr["journey_status"] == "EN_ROUTE"
+    late = tc.patch(f"/appointments/{apt_id}/journey", json={"action": "LATE_15M", "traffic_level": "heavy"}).json()
+    assert late["journey_status"] == "LATE_15M"
+    notifs = tc.get("/notifications").json()
+    assert any(n["kind"] == "QUEUE_MOVED" and n["channel"] == "mock SMS" for n in notifs)
+
+    # 4. Bedside actions + Nurse backup/escalate + Rebind bed
+    bs_w = tc.post("/device-events", json={"event_id": "REQ-BS-T1", "device_id": "BED-04", "request_type": "WATER", "payload": {}}).json()
+    assert bs_w["routed_role"] == "Nurse" and bs_w["fasting_restricted"] is True
+    b1 = tc.post(f"/tasks/{bs_w['task_id']}/escalate", json={"mode": "BACKUP"}).json()
+    assert b1["assigned_role"] == "Backup Nurse"
+    b2 = tc.post(f"/tasks/{bs_w['task_id']}/escalate", json={"mode": "BACKUP"}).json()
+    assert b2["assigned_role"] == "Nursing Supervisor"
+    reb = tc.post("/api/devices/rebind-bed", json={"device_id": "BED-02", "bed_label": "Ward B · Bed 09"}).json()
+    assert reb["bed_label"] == "Ward B · Bed 09"
+    dash = tc.get("/dashboard").json()
+    assert any(ev["action"] == "DEVICE_REBOUND_TO_BED" for ev in dash["audit"])
+
+
+def test_health_and_cors_allows_any_localhost_port(client):
+    tc, _ = client
+    h = tc.get("/health")
+    assert h.status_code == 200
+    assert h.json().get("status") == "ok"
+
+    for origin in ("http://localhost:5173", "http://localhost:4173", "http://127.0.0.1:3000"):
+        preflight = tc.options(
+            "/health",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-allow-origin") == origin
+
+
+def test_voice_multiturn_context_spoken_time_and_suggestions(client):
+    tc, _ = client
+    p = tc.post(
+        "/patients",
+        json={"name": "Kiran Rao", "phone": "9888777666", "dob": "1991-03-14", "language": "English"},
+    ).json()
+
+    # Turn 1: Ask ENT slots without booking yet -> remembers department + returns unverified suggestions
+    t1 = tc.post(
+        "/agent/turn",
+        json={"session_id": "SESS-MULTI-1", "text": "Check ENT slots", "language": "English"},
+    ).json()
+    assert t1["tool_calls"][0]["result"]["department"] == "ENT"
+    assert len(t1.get("suggestions", [])) >= 2
+
+    # Turn 2: Verify -> suggestions advance to verified/booking actions
+    t2 = tc.post(
+        "/agent/turn",
+        json={"session_id": "SESS-MULTI-1", "text": "Verify 9888777666 1991-03-14", "language": "English"},
+    ).json()
+    assert t2["state"] == "VERIFIED"
+    assert any("Book" in s for s in t2.get("suggestions", []))
+
+    # Turn 3: Carry over ENT department from Turn 1 and match spoken time "11 am"
+    t3 = tc.post(
+        "/agent/turn",
+        json={"session_id": "SESS-MULTI-1", "text": "Book 11 am slot", "language": "English"},
+    ).json()
+    assert t3["state"] == "BOOKED"
+    book_tc = next(c for c in t3["tool_calls"] if c["name"] == "book")
+    assert book_tc["result"]["department"] == "ENT"
+    assert "T11:00" in book_tc["result"]["slot"]
+    assert p["patient_id"] == book_tc["result"]["patient_id"]
+
+

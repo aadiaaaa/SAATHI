@@ -11,18 +11,38 @@ const PREVIEW_HOME = {
   fallback_distance_km: 4.5,
 };
 
+const TRAFFIC_FACTORS = [
+  { id: "light", mult: 1.0, key: "map.trafficLight" },
+  { id: "moderate", mult: 1.25, key: "map.trafficModerate" },
+  { id: "heavy", mult: 1.6, key: "map.trafficHeavy" },
+];
+
 const MEMORY_ROUTE_CACHE = new Map();
 
-function buildRouteResult(minMins, distanceKm, coords, source) {
-  const safeMin = Math.max(5, Math.round(minMins));
-  const safeMax = Math.max(safeMin + 5, Math.round(safeMin * 1.6));
+function buildBaseRoute(baseMins, distanceKm, coords, source) {
   return {
-    minMins: safeMin,
-    maxMins: safeMax,
-    travelRange: `${safeMin}-${safeMax} mins`,
+    baseMins: Math.max(5, Math.round(baseMins)),
     distanceKm: Number(Number(distanceKm || 4.5).toFixed(1)),
     coords,
     source,
+  };
+}
+
+function applyTrafficToRoute(baseRoute, trafficId = "moderate") {
+  const entry = TRAFFIC_FACTORS.find((f) => f.id === trafficId) || TRAFFIC_FACTORS[1];
+  const minMins = Math.max(5, Math.round(baseRoute.baseMins * entry.mult));
+  const maxMins =
+    trafficId === "light"
+      ? Math.max(minMins + 3, Math.round(baseRoute.baseMins * 1.15))
+      : trafficId === "heavy"
+        ? Math.max(minMins + 6, Math.round(baseRoute.baseMins * 1.85))
+        : Math.max(minMins + 4, Math.round(baseRoute.baseMins * 1.45));
+  return {
+    ...baseRoute,
+    traffic: entry.id,
+    minMins,
+    maxMins,
+    travelRange: `${minMins}-${maxMins} mins`,
   };
 }
 
@@ -52,7 +72,13 @@ function writeCachedRoute(cacheKey, routeObj) {
   }
 }
 
-export default function TravelMap({ patient, onRouteChange, t }) {
+export default function TravelMap({
+  patient,
+  trafficMode = "moderate",
+  onTrafficChange,
+  onRouteChange,
+  t,
+}) {
   const mapElRef = useRef(null);
   const mapObjRef = useRef(null);
   const layerGroupRef = useRef(null);
@@ -72,17 +98,23 @@ export default function TravelMap({ patient, onRouteChange, t }) {
   const hospLng = Number(patient?.hospital?.lng || DEFAULT_HOSPITAL.lng);
   const patientKey = patient?.patient_id || "preview";
 
-  const [routeState, setRouteState] = useState(() =>
-    buildRouteResult(fallbackMins, fallbackKm, [[homeLat, homeLng], [hospLat, hospLng]], "loading")
+  const [baseRoute, setBaseRoute] = useState(() =>
+    buildBaseRoute(fallbackMins, fallbackKm, [[homeLat, homeLng], [hospLat, hospLng]], "loading")
   );
+  const routeState = applyTrafficToRoute(baseRoute, trafficMode);
   const [mapError, setMapError] = useState(false);
   const [tileError, setTileError] = useState(false);
+
+  // Notify parent whenever computed route or selected traffic multiplier changes
+  useEffect(() => {
+    onRouteChangeRef.current?.(routeState);
+  }, [baseRoute, trafficMode]);
 
   // Fetch OSRM route (or cached per patient) with non-blocking fallback to stored duration
   useEffect(() => {
     let cancelled = false;
     const cacheKey = `${patientKey}_${homeLat}_${homeLng}`;
-    const fallbackResult = buildRouteResult(
+    const fallbackResult = buildBaseRoute(
       fallbackMins,
       fallbackKm,
       [
@@ -94,14 +126,15 @@ export default function TravelMap({ patient, onRouteChange, t }) {
 
     const cached = readCachedRoute(cacheKey);
     if (cached) {
-      setRouteState(cached);
-      onRouteChangeRef.current?.(cached);
+      const normalized = cached.baseMins
+        ? cached
+        : buildBaseRoute(cached.minMins || fallbackMins, cached.distanceKm || fallbackKm, cached.coords, "cached");
+      setBaseRoute(normalized);
       return undefined;
     }
 
     // Emit immediate non-blocking fallback estimate while OSRM is queried
-    setRouteState({ ...fallbackResult, source: "loading" });
-    onRouteChangeRef.current?.(fallbackResult);
+    setBaseRoute({ ...fallbackResult, source: "loading" });
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
@@ -119,15 +152,13 @@ export default function TravelMap({ patient, onRouteChange, t }) {
           throw new Error("Empty OSRM route");
         }
         const coords = route.geometry.coordinates.map(([lng, lat]) => [lat, lng]);
-        const computed = buildRouteResult(route.duration / 60, route.distance / 1000, coords, "osrm");
+        const computed = buildBaseRoute(route.duration / 60, route.distance / 1000, coords, "osrm");
         writeCachedRoute(cacheKey, computed);
-        setRouteState(computed);
-        onRouteChangeRef.current?.(computed);
+        setBaseRoute(computed);
       })
       .catch(() => {
         if (cancelled) return;
-        setRouteState(fallbackResult);
-        onRouteChangeRef.current?.(fallbackResult);
+        setBaseRoute(fallbackResult);
       })
       .finally(() => clearTimeout(timer));
 
@@ -187,7 +218,7 @@ export default function TravelMap({ patient, onRouteChange, t }) {
           ];
 
       L.polyline(lineCoords, {
-        color: "#5F7F67",
+        color: trafficMode === "heavy" ? "#C48A2F" : "#5F7F67",
         weight: 4,
         dashArray: routeState.source === "fallback" || routeState.source === "loading" ? "6 6" : undefined,
       }).addTo(group);
@@ -217,7 +248,7 @@ export default function TravelMap({ patient, onRouteChange, t }) {
     } catch {
       setMapError(true);
     }
-  }, [routeState, homeLat, homeLng, hospLat, hospLng, mapError, t]);
+  }, [baseRoute, trafficMode, homeLat, homeLng, hospLat, hospLng, mapError, t]);
 
   const sourceLabel =
     routeState.source === "osrm"
@@ -235,6 +266,20 @@ export default function TravelMap({ patient, onRouteChange, t }) {
         <span className="helper" style={{ margin: 0 }}>
           {sourceLabel}
         </span>
+      </div>
+
+      <div className="lang-chips" role="group" aria-label={t("map.trafficLabel")}>
+        {TRAFFIC_FACTORS.map((item) => (
+          <button
+            type="button"
+            key={item.id}
+            className={"chip " + (trafficMode === item.id ? "active" : "")}
+            aria-pressed={trafficMode === item.id}
+            onClick={() => onTrafficChange?.(item.id)}
+          >
+            {t(item.key)}
+          </button>
+        ))}
       </div>
 
       {!mapError ? (

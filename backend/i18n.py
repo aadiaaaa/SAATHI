@@ -156,6 +156,11 @@ TEMPLATES: dict[str, dict[str, str]] = {
             "Please share your verified patient details (or verify with phone and date of birth) "
             "and which department or doctor you would like to see."
         ),
+        "ai_offline_handoff": "AI assistant is offline, connecting you to staff.",
+        "turn_hold_wait": "Take your time.",
+        "turn_hold_handoff_offer": (
+            "I have not heard from you for 20 seconds. Would you like me to connect you with hospital staff?"
+        ),
     },
     "Hindi": {
         "urgent_handoff": (
@@ -211,6 +216,11 @@ TEMPLATES: dict[str, dict[str, str]] = {
         ),
         "need_verify": "सत्यापन के लिए कृपया अपना पंजीकृत फ़ोन नंबर और जन्म तिथि (YYYY-MM-DD) बताएं।",
         "need_book_details": "कृपया सत्यापन के लिए फ़ोन नंबर व जन्म तिथि और पसंदीदा विभाग या डॉक्टर बताएं।",
+        "ai_offline_handoff": "AI सहायक अभी ऑफ़लाइन है, आपको अस्पताल स्टाफ़ से जोड़ा जा रहा है।",
+        "turn_hold_wait": "अपना समय लें, कोई जल्दी नहीं है।",
+        "turn_hold_handoff_offer": (
+            "20 सेकंड से आपकी आवाज़ नहीं आई है। क्या मैं आपको सहायता के लिए अस्पताल स्टाफ़ से जोड़ दूँ?"
+        ),
     },
     "Kannada": {
         "urgent_handoff": (
@@ -266,6 +276,11 @@ TEMPLATES: dict[str, dict[str, str]] = {
         ),
         "need_verify": "ಪರಿಶೀಲನೆಗಾಗಿ ದಯವಿಟ್ಟು ನಿಮ್ಮ ಫೋನ್ ಸಂಖ್ಯೆ ಮತ್ತು ಜನ್ಮ ದಿನಾಂಕ (YYYY-MM-DD) ನೀಡಿ.",
         "need_book_details": "ದಯವಿಟ್ಟು ಪರಿಶೀಲನೆಗಾಗಿ ಫೋನ್ ಸಂಖ್ಯೆ ಮತ್ತು ಜನ್ಮ ದಿನಾಂಕ ಹಾಗೂ ಬೇಕಾದ ವಿಭಾಗ ಅಥವಾ ವೈದ್ಯರನ್ನು ತಿಳಿಸಿ.",
+        "ai_offline_handoff": "AI ಸಹಾಯಕರು ಈಗ ಆಫ್‌ಲೈನ್‌ನಲ್ಲಿದ್ದಾರೆ, ನಿಮ್ಮನ್ನು ಆಸ್ಪತ್ರೆ ಸಿಬ್ಬಂದಿಗೆ ಸಂಪರ್ಕಿಸಲಾಗುತ್ತಿದೆ.",
+        "turn_hold_wait": "ನಿಮ್ಮ ಸಮಯ ತೆಗೆದುಕೊಳ್ಳಿ.",
+        "turn_hold_handoff_offer": (
+            "ಕಳೆದ 20 ಸೆಕೆಂಡುಗಳಿಂದ ನಿಮ್ಮ ಮಾತು ಕೇಳಿಸಲಿಲ್ಲ. ಸಹಾಯಕ್ಕಾಗಿ ಆಸ್ಪತ್ರೆ ಸಿಬ್ಬಂದಿಗೆ ಸಂಪರ್ಕಿಸಲೇ?"
+        ),
     },
     "Telugu": {
         "urgent_handoff": (
@@ -321,6 +336,11 @@ TEMPLATES: dict[str, dict[str, str]] = {
         ),
         "need_verify": "ధృవీకరణ కోసం దయచేసి మీ ఫోన్ నంబర్ మరియు పుట్టిన తేదీ (YYYY-MM-DD) చెప్పండి.",
         "need_book_details": "దయచేసి ధృవీకరణ కోసం ఫోన్ నంబర్, పుట్టిన తేదీ మరియు కావలసిన విభాగం లేదా డాక్టర్ పేరు చెప్పండి.",
+        "ai_offline_handoff": "AI సహాయకుడు ప్రస్తుతం ఆఫ్‌లైన్‌లో ఉన్నారు, మిమ్మల్ని ఆసుపత్రి సిబ్బందికి కనెక్ట్ చేస్తున్నాము.",
+        "turn_hold_wait": "మీ సమయం తీసుకోండి.",
+        "turn_hold_handoff_offer": (
+            "గత 20 సెకన్లుగా మీ మాట వినిపించలేదు. సహాయం కోసం ఆసుపత్రి సిబ్బందికి మిమ్మల్ని కనెక్ట్ చేయమంటారా?"
+        ),
     },
 }
 

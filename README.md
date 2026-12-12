@@ -18,11 +18,19 @@ Voice-first hospital coordination prototype built with:
 
 ## Setup & Run Commands
 
+### Quick Start (Backend + Frontend Together)
+From the project root (after creating `backend/.venv` and running `npm install` in `frontend/`):
+```bash
+npm start
+```
+(Or from `frontend/`: `npm run start:all`.)
+
 ### 1. Environment Variables
 Copy the example environment file before adding optional API keys (never commit `.env`):
 ```bash
 cp .env.example .env
 ```
+Frontend API base defaults to `http://127.0.0.1:8000` and can be overridden in `frontend/.env.local` with `VITE_API_BASE=http://127.0.0.1:8000`.
 
 ### 2. Run the Backend (`uvicorn`)
 ```bash

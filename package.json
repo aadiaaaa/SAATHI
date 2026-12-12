@@ -1,0 +1,9 @@
+{
+  "name": "saathi-workspace",
+  "private": true,
+  "version": "0.3.0",
+  "scripts": {
+    "start": "node start.mjs",
+    "dev": "node start.mjs"
+  }
+}

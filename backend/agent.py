@@ -1,11 +1,12 @@
 """Voice-agent session orchestration, urgency gate execution, and Live Calls view."""
 
 import json
+import os
 import time
 from typing import Any
 import uuid
 
-from db import audit, connect, now
+from db import audit, connect, get_ai_enabled, now, set_ai_enabled
 from domain import (
     DomainError,
     book_appointment_service,
@@ -16,10 +17,135 @@ from domain import (
     reschedule_appointment_service,
     verify_patient_service,
 )
-from i18n import normalize_language
+from i18n import get_template, normalize_language
 import llm
 from privacy import mask_phone, mask_phones_in_text, mask_sensitive_data
 from urgency import check_urgency
+
+
+def set_ai_enabled_service(enabled: bool, actor: str = "ADMIN") -> dict[str, Any]:
+    """Toggle runtime AI_ENABLED flag and log audit trail."""
+    state = set_ai_enabled(enabled)
+    with connect() as con:
+        audit(con, actor, "AI_LAYER_TOGGLED", "AI_RUNTIME", f"AI_ENABLED={str(state).lower()}")
+    return {"ai_enabled": state}
+
+
+def get_capabilities_service() -> dict[str, Any]:
+    """Return live runtime capabilities: Gemini, Sarvam, Browser voice, Local mode & Circuit Breaker."""
+    cb = llm.get_circuit_breaker_status()
+    has_gemini = bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+    has_sarvam = bool(os.getenv("SARVAM_API_KEY"))
+    ai_on = get_ai_enabled()
+    return {
+        "ai_enabled": ai_on,
+        "gemini": ai_on and has_gemini and cb["state"] != "OPEN",
+        "gemini_configured": has_gemini,
+        "sarvam": has_sarvam,
+        "browser_voice": True,
+        "local_mode": (not ai_on) or (not has_gemini) or cb["state"] == "OPEN",
+        "circuit_breaker": cb,
+        "llm_model": os.getenv("SAATHI_LLM_MODEL", "gemini-4-hydrogen"),
+        "sarvam_tts_model": os.getenv("SAATHI_SARVAM_TTS_MODEL", "bulbul:v3"),
+        "sarvam_stt_model": os.getenv("SAATHI_SARVAM_STT_MODEL", "saarika:v2.5"),
+    }
+
+
+def _summarize_tool_actions(tool_calls: list[dict[str, Any]], escalated: bool, mode: str) -> str:
+    if not tool_calls:
+        if escalated:
+            return "Staff handoff created"
+        if mode == "circuit_breaker":
+            return "Circuit-breaker local reply"
+        if mode == "local_fallback":
+            return "Local deterministic guidance"
+        return "Assistant reply"
+    parts = []
+    for tc in tool_calls:
+        name = tc.get("name", "action")
+        res = tc.get("result") or {}
+        ok = res.get("ok")
+        if name == "book" and ok:
+            parts.append(f"Booked {res.get('appointment_id', '')}".strip())
+        elif name == "reschedule" and ok:
+            parts.append(f"Rescheduled {res.get('appointment_id', '')}".strip())
+        elif name == "verify_patient" and ok:
+            parts.append(f"Verified {res.get('patient_id', '')}".strip())
+        elif name == "register_patient" and ok:
+            parts.append(f"Registered {res.get('patient_id', '')}".strip())
+        elif name == "list_slots" and ok:
+            parts.append(f"Checked slots ({len(res.get('slots', []))})")
+        elif name == "handoff_to_staff":
+            parts.append(f"Staff handoff ({res.get('task_id', '')})".strip())
+        elif name == "get_knowledge":
+            parts.append("Approved hospital guide" if res.get("found") else "Unknown info -> offer staff")
+        else:
+            parts.append(f"{name} ({'ok' if ok else 'failed'})")
+    return " · ".join(parts)
+
+
+def evaluate_turn_hold_service(
+    session_id: str | None,
+    silent_seconds: float,
+    language: str = "English",
+) -> dict[str, Any]:
+    """Handle mid-turn silence: 8s -> 'Take your time', 20s -> human handoff offer (never 'safe'/'done')."""
+    lang = normalize_language(language)
+    session = _get_or_create_session(session_id, lang)
+    sid = session["id"]
+    current_state = session.get("state") or "ACTIVE"
+
+    if silent_seconds >= 20:
+        reply = get_template(lang, "turn_hold_handoff_offer")
+        _save_turn(sid, "assistant", reply, [], 1, False)
+        with connect() as con:
+            audit(
+                con,
+                "AGENT",
+                "AGENT_SILENCE_HANDOFF_OFFERED",
+                sid,
+                f"Caller silent for {round(silent_seconds, 1)}s mid-turn; offered human handoff (never marked safe/done)",
+            )
+        return {
+            "session_id": sid,
+            "action": "OFFER_HANDOFF",
+            "offer_handoff": True,
+            "escalated": False,
+            "safe_to_close": False,
+            "reply": reply,
+            "state": current_state,
+        }
+
+    if silent_seconds >= 8:
+        reply = get_template(lang, "turn_hold_wait")
+        _save_turn(sid, "assistant", reply, [], 1, False)
+        with connect() as con:
+            audit(
+                con,
+                "AGENT",
+                "AGENT_TURN_HOLD_WAIT",
+                sid,
+                f"Caller silent for {round(silent_seconds, 1)}s mid-turn; prompted 'Take your time'",
+            )
+        return {
+            "session_id": sid,
+            "action": "TAKE_YOUR_TIME",
+            "offer_handoff": False,
+            "escalated": False,
+            "safe_to_close": False,
+            "reply": reply,
+            "state": current_state,
+        }
+
+    return {
+        "session_id": sid,
+        "action": "WAIT",
+        "offer_handoff": False,
+        "escalated": False,
+        "safe_to_close": False,
+        "reply": "",
+        "state": current_state,
+    }
 
 
 def _get_or_create_session(session_id: str | None, language: str) -> dict[str, Any]:
@@ -229,6 +355,37 @@ def _build_tool_executor(session_id: str, session_context: dict[str, Any]):
     return execute_tool
 
 
+def _build_next_suggestions(lang: str, context: dict[str, Any], escalated: bool) -> list[str]:
+    """Return localized context-aware next-step voice prompts."""
+    if escalated:
+        return {
+            "English": ["Start new conversation", "Check Cardiology slots", "Hospital hours & parking"],
+            "Hindi": ["नई बातचीत शुरू करें", "कार्डियोलॉजी स्लॉट देखें", "अस्पताल समय और पार्किंग"],
+            "Kannada": ["ಹೊಸ ಸಂಭಾಷಣೆ ಆರಂಭಿಸಿ", "ಕಾರ್ಡಿಯಾಲಜಿ ಸ್ಲಾಟ್ ನೋಡಿ", "ಆಸ್ಪತ್ರೆ ಸಮಯ ಮತ್ತು ಪಾರ್ಕಿಂಗ್"],
+            "Telugu": ["కొత్త సంభాషణ ప్రారంభించండి", "కార్డియాలజీ స్లాట్లు చూడండి", "ఆసుపత్రి వేళలు & పార్కింగ్"],
+        }.get(lang, [])
+    if not context.get("patient_id"):
+        return {
+            "English": ["Check Cardiology slots", "Verify 9800102088 1993-04-12", "Hospital hours & directions"],
+            "Hindi": ["कार्डियोलॉजी स्लॉट देखें", "सत्यापित करें 9800102088 1993-04-12", "अस्पताल समय और पता"],
+            "Kannada": ["ಕಾರ್ಡಿಯಾಲಜಿ ಸ್ಲಾಟ್ ನೋಡಿ", "ಪರಿಶೀಲಿಸಿ 9800102088 1993-04-12", "ಆಸ್ಪತ್ರೆ ಸಮಯ ಮತ್ತು ವಿಳಾಸ"],
+            "Telugu": ["కార్డియాలజీ స్లాట్లు చూడండి", "ధృవీకరించండి 9800102088 1993-04-12", "ఆసుపత్రి వేళలు & చిరునామా"],
+        }.get(lang, [])
+    if not context.get("appointment_id"):
+        return {
+            "English": ["Book earliest Cardiology slot", "Check General Medicine slots", "Preparation guidance"],
+            "Hindi": ["सबसे पहला कार्डियोलॉजी स्लॉट बुक करें", "जनरल मेडिसिन स्लॉट देखें", "जांच की तैयारी के निर्देश"],
+            "Kannada": ["ಮೊದಲ ಕಾರ್ಡಿಯಾಲಜಿ ಸ್ಲಾಟ್ ಬುಕ್ ಮಾಡಿ", "ಜನರಲ್ ಮೆಡಿಸಿನ್ ಸ್ಲಾಟ್ ನೋಡಿ", "ತಪಾಸಣೆ ತಯಾರಿ ಮಾರ್ಗದರ್ಶಿ"],
+            "Telugu": ["మొదటి కార్డియాలజీ స్లాట్ బుక్ చేయండి", "జనరల్ మెడిసిన్ స్లాట్లు చూడండి", "పరీక్షల సన్నాహక సూచనలు"],
+        }.get(lang, [])
+    return {
+        "English": ["Preparation guidance", "Hospital directions & parking", "Talk to hospital staff"],
+        "Hindi": ["जांच की तैयारी के निर्देश", "अस्पताल समय और पार्किंग", "अस्पताल स्टाफ से बात करें"],
+        "Kannada": ["ತಪಾಸಣೆ ತಯಾರಿ ಮಾರ್ಗದರ್ಶಿ", "ಆಸ್ಪತ್ರೆ ಸಮಯ ಮತ್ತು ಪಾರ್ಕಿಂಗ್", "ಆಸ್ಪತ್ರೆ ಸಿಬ್ಬಂದಿಯೊಂದಿಗೆ ಮಾತನಾಡಿ"],
+        "Telugu": ["పరీక్షల సన్నాహక సూచనలు", "ఆసుపత్రి వేళలు & పార్కింగ్", "ఆసుపత్రి సిబ్బందితో మాట్లాడండి"],
+    }.get(lang, [])
+
+
 def handle_agent_turn(
     session_id: str | None,
     text: str,
@@ -280,16 +437,60 @@ def handle_agent_turn(
             "tool_calls": [],
             "escalated": True,
             "latency_ms": latency_ms,
+            "ai_enabled": get_ai_enabled(),
+            "action_summary": f"Urgency triage ({urgency['matched']}) -> {task['task_id']}",
+            "execution_mode": "urgency_gate",
         }
 
-    # 2. Normal turn -> persist user turn, then call LLM with tool calling
+    # 2. Cloud-outage / Kill-AI check: never call LLM when AI_ENABLED is False
+    if not get_ai_enabled():
+        _save_turn(sid, "user", clean_text, [], 0, False)
+        task = create_task_service(
+            kind="STAFF_HANDOFF",
+            description=f"[AI OFFLINE HANDOFF] {clean_text}",
+            patient_id=session.get("patient_id"),
+            actor="AGENT",
+        )
+        _update_session_state(
+            sid,
+            "ESCALATED",
+            extracted_updates={"handoff_task_id": task["task_id"], "handoff_reason": "AI_OFFLINE"},
+        )
+        reply = get_template(lang, "ai_offline_handoff")
+        latency_ms = max(1, int(round((time.perf_counter() - started) * 1000)))
+        _save_turn(sid, "assistant", reply, [], latency_ms, True)
+        with connect() as con:
+            audit(
+                con,
+                "AGENT",
+                "AGENT_AI_OFFLINE_HANDOFF",
+                sid,
+                f"AI_ENABLED=false; created staff handoff task {task['task_id']}, latency={latency_ms}ms",
+            )
+        return {
+            "session_id": sid,
+            "reply": reply,
+            "state": "ESCALATED",
+            "tool_calls": [],
+            "escalated": True,
+            "latency_ms": latency_ms,
+            "ai_enabled": False,
+            "action_summary": f"AI offline -> Staff handoff ({task['task_id']})",
+            "execution_mode": "ai_offline",
+        }
+
+    # 3. Normal turn -> persist user turn, then call LLM with tool calling
     _save_turn(sid, "user", clean_text, [], 0, False)
 
+    session_extracted = json.loads(session.get("extracted_json") or "{}")
     session_context = {
         "session_id": sid,
         "patient_id": session.get("patient_id"),
         "language": lang,
         "state": session.get("state", "ACTIVE"),
+        "department": session_extracted.get("department"),
+        "doctor": session_extracted.get("doctor"),
+        "appointment_id": session_extracted.get("appointment_id"),
         "travel_time_range": travel_time_range,
         "fasting_required": fasting_required,
         "wheelchair_needed": wheelchair_needed,
@@ -322,6 +523,14 @@ def handle_agent_turn(
             f"state={next_state}, tools={len(masked_tool_calls)}, latency={latency_ms}ms",
         )
 
+    exec_mode = llm_res.get("execution_mode", "local_fallback")
+    action_summary = _summarize_tool_actions(masked_tool_calls, escalated, exec_mode)
+    latest_extracted = json.loads(latest_session.get("extracted_json") or "{}")
+    suggestion_ctx = {
+        "patient_id": latest_session.get("patient_id"),
+        "appointment_id": latest_extracted.get("appointment_id"),
+    }
+
     return {
         "session_id": sid,
         "reply": reply,
@@ -329,6 +538,11 @@ def handle_agent_turn(
         "tool_calls": masked_tool_calls,
         "escalated": escalated,
         "latency_ms": latency_ms,
+        "ai_enabled": True,
+        "action_summary": action_summary,
+        "execution_mode": exec_mode,
+        "model": llm_res.get("model"),
+        "suggestions": _build_next_suggestions(lang, suggestion_ctx, escalated),
     }
 
 
