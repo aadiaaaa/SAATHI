@@ -1,0 +1,441 @@
+SAATHI - PROGRESS SNAPSHOT
+Root: C:\Users\aadya\.gemini\antigravity\scratch\saathi-starter
+
+=== FOLDER TREE (excluding .venv/, __pycache__/, node_modules/ contents) ===
+saathi-starter/
+|-- backend/
+|   |-- .venv/ [excluded]
+|   |-- __pycache__/ [excluded]
+|   |-- main.py
+|   |-- requirements.txt
+|   |-- saathi.db
+|   |-- saathi.db-shm
+|   \-- saathi.db-wal
+|-- docs/
+|   |-- build-checklist.md
+|   \-- hardware-event-contract.md
+|-- frontend/
+|   |-- node_modules/ [excluded]
+|   |-- src/
+|   |   |-- App.jsx
+|   |   |-- main.jsx
+|   |   \-- style.css
+|   |-- index.html
+|   |-- package.json
+|   \-- package-lock.json
+\-- README.md
+
+================================================================================
+FILE: backend/main.py
+================================================================================
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sqlite3
+import uuid
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+DB_PATH = Path(__file__).with_name("saathi.db")
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def connect():
+    con = sqlite3.connect(DB_PATH, timeout=10)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    return con
+
+
+def init_db():
+    with connect() as con:
+        con.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS patients (
+            id TEXT PRIMARY KEY, name TEXT NOT NULL, phone TEXT NOT NULL,
+            language TEXT NOT NULL DEFAULT 'English', created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS appointments (
+            id TEXT PRIMARY KEY, patient_id TEXT NOT NULL REFERENCES patients(id),
+            department TEXT NOT NULL, doctor TEXT NOT NULL, slot TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'BOOKED', created_at TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS uq_active_doctor_slot
+            ON appointments(doctor, slot) WHERE status='BOOKED';
+        CREATE TABLE IF NOT EXISTS tasks (
+            id TEXT PRIMARY KEY, patient_id TEXT REFERENCES patients(id),
+            kind TEXT NOT NULL, description TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'OPEN', owner TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS audit_events (
+            id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL,
+            entity_id TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS device_events (
+            event_id TEXT PRIMARY KEY, device_id TEXT NOT NULL,
+            request_type TEXT NOT NULL, payload TEXT NOT NULL,
+            received_at TEXT NOT NULL
+        );
+        """)
+        # Seed predictable synthetic slots once.
+        count = con.execute("SELECT COUNT(*) AS n FROM appointments").fetchone()["n"]
+        # Availability is generated separately; no appointment seed needed.
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    init_db()
+    yield
+
+
+app = FastAPI(title="SAATHI Prototype API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_credentials=True, allow_methods=["*"], allow_headers=["*"],
+)
+
+
+class PatientIn(BaseModel):
+    name: str = Field(min_length=2, max_length=80)
+    phone: str = Field(min_length=6, max_length=20)
+    language: str = "English"
+
+
+class BookingIn(BaseModel):
+    patient_id: str
+    department: str
+    doctor: str
+    slot: str
+
+
+class RescheduleIn(BaseModel):
+    new_slot: str
+
+
+class TaskIn(BaseModel):
+    patient_id: str | None = None
+    kind: str = "URGENT_CONCERN"
+    description: str = Field(min_length=3, max_length=500)
+
+
+class TaskUpdate(BaseModel):
+    status: str
+    owner: str | None = None
+    resolution: str | None = None
+
+
+class DeviceEventIn(BaseModel):
+    event_id: str
+    device_id: str
+    request_type: str
+    payload: dict = {}
+
+
+def audit(con, actor, action, entity_id, details):
+    con.execute(
+        "INSERT INTO audit_events VALUES (?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), actor, action, entity_id, details, now())
+    )
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "SAATHI API"}
+
+
+@app.get("/departments")
+def departments():
+    return [
+        {"name": "Cardiology", "doctors": ["Dr. Meera Rao", "Dr. Arjun Nair"]},
+        {"name": "General Medicine", "doctors": ["Dr. Kavya Menon", "Dr. Rohan Das"]},
+        {"name": "Orthopaedics", "doctors": ["Dr. Neha Iyer"]},
+        {"name": "ENT", "doctors": ["Dr. Vikram Shah"]},
+    ]
+
+
+@app.get("/slots")
+def slots(doctor: str):
+    # Synthetic deterministic slots; booked slots are removed from availability.
+    base = datetime.now().replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=1)
+    candidates = []
+    for day in range(3):
+        for hour in (9, 10, 11, 14, 15):
+            dt = (base + timedelta(days=day)).replace(hour=hour)
+            candidates.append(dt.isoformat(timespec="minutes"))
+    with connect() as con:
+        booked = {r["slot"] for r in con.execute(
+            "SELECT slot FROM appointments WHERE doctor=? AND status='BOOKED'", (doctor,)
+        )}
+    return {"doctor": doctor, "slots": [s for s in candidates if s not in booked]}
+
+
+@app.post("/patients")
+def create_patient(data: PatientIn):
+    patient_id = "PAT-" + uuid.uuid4().hex[:8].upper()
+    with connect() as con:
+        con.execute(
+            "INSERT INTO patients VALUES (?, ?, ?, ?, ?)",
+            (patient_id, data.name.strip(), data.phone.strip(), data.language, now())
+        )
+        audit(con, "PATIENT", "PATIENT_REGISTERED", patient_id, "Synthetic demo registration")
+    return {"patient_id": patient_id, "name": data.name.strip(), "verified": True}
+
+
+@app.post("/patients/verify")
+def verify_patient(phone: str):
+    with connect() as con:
+        row = con.execute("SELECT id, name FROM patients WHERE phone=?", (phone,)).fetchone()
+    if not row:
+        raise HTTPException(404, "No matching synthetic patient. Register first.")
+    return {"patient_id": row["id"], "name": row["name"], "verified": True}
+
+
+@app.post("/appointments")
+def book(data: BookingIn):
+    appointment_id = "APT-" + uuid.uuid4().hex[:8].upper()
+    with connect() as con:
+        patient = con.execute("SELECT id FROM patients WHERE id=?", (data.patient_id,)).fetchone()
+        if not patient:
+            raise HTTPException(404, "Patient not found")
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "INSERT INTO appointments VALUES (?, ?, ?, ?, ?, 'BOOKED', ?)",
+                (appointment_id, data.patient_id, data.department, data.doctor, data.slot, now())
+            )
+            audit(con, "PATIENT", "APPOINTMENT_BOOKED", appointment_id, data.slot)
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "That doctor and slot are no longer available.")
+    return {"appointment_id": appointment_id, "status": "BOOKED", "slot": data.slot}
+
+
+@app.get("/patients/{patient_id}/appointments")
+def patient_appointments(patient_id: str):
+    with connect() as con:
+        rows = con.execute(
+            "SELECT * FROM appointments WHERE patient_id=? ORDER BY created_at DESC",
+            (patient_id,)
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.patch("/appointments/{appointment_id}/reschedule")
+def reschedule(appointment_id: str, data: RescheduleIn):
+    with connect() as con:
+        row = con.execute(
+            "SELECT * FROM appointments WHERE id=? AND status='BOOKED'", (appointment_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Active appointment not found")
+        try:
+            con.execute("BEGIN IMMEDIATE")
+            con.execute(
+                "UPDATE appointments SET status='RESCHEDULED' WHERE id=?", (appointment_id,)
+            )
+            new_id = "APT-" + uuid.uuid4().hex[:8].upper()
+            con.execute(
+                "INSERT INTO appointments VALUES (?, ?, ?, ?, ?, 'BOOKED', ?)",
+                (new_id, row["patient_id"], row["department"], row["doctor"], data.new_slot, now())
+            )
+            audit(con, "PATIENT", "APPOINTMENT_RESCHEDULED", new_id,
+                  f"Replaced {appointment_id}; new slot {data.new_slot}")
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "New slot unavailable; original appointment is retained.")
+    return {"appointment_id": new_id, "status": "BOOKED", "slot": data.new_slot}
+
+
+@app.post("/tasks")
+def create_task(data: TaskIn):
+    task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
+    with connect() as con:
+        if data.patient_id and not con.execute(
+            "SELECT id FROM patients WHERE id=?", (data.patient_id,)
+        ).fetchone():
+            raise HTTPException(404, "Patient not found")
+        con.execute(
+            "INSERT INTO tasks VALUES (?, ?, ?, ?, 'OPEN', NULL, ?, ?)",
+            (task_id, data.patient_id, data.kind, data.description, now(), now())
+        )
+        audit(con, "SYSTEM", "STAFF_TASK_CREATED", task_id, data.kind)
+    return {"task_id": task_id, "status": "OPEN", "message": "Routed to hospital staff."}
+
+
+@app.get("/dashboard")
+def dashboard():
+    with connect() as con:
+        tasks = [dict(r) for r in con.execute(
+            "SELECT * FROM tasks ORDER BY CASE status WHEN 'OPEN' THEN 0 WHEN 'ACKNOWLEDGED' THEN 1 ELSE 2 END, created_at DESC"
+        )]
+        appointments = [dict(r) for r in con.execute(
+            """SELECT a.*, p.name AS patient_name FROM appointments a
+               JOIN patients p ON p.id=a.patient_id
+               WHERE a.status='BOOKED' ORDER BY a.slot"""
+        )]
+        events = [dict(r) for r in con.execute(
+            "SELECT * FROM audit_events ORDER BY created_at DESC LIMIT 20"
+        )]
+    return {"tasks": tasks, "appointments": appointments, "audit": events}
+
+
+@app.patch("/tasks/{task_id}")
+def update_task(task_id: str, data: TaskUpdate):
+    allowed = {"OPEN", "ACKNOWLEDGED", "RESOLVED"}
+    if data.status not in allowed:
+        raise HTTPException(400, "Invalid task status")
+    with connect() as con:
+        row = con.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Task not found")
+        con.execute(
+            "UPDATE tasks SET status=?, owner=COALESCE(?, owner), updated_at=? WHERE id=?",
+            (data.status, data.owner, now(), task_id)
+        )
+        audit(con, "STAFF", "TASK_" + data.status, task_id, data.resolution or "")
+    return {"task_id": task_id, "status": data.status}
+
+
+@app.post("/device-events")
+def device_event(data: DeviceEventIn):
+    # Idempotent event ID: retransmission cannot create a second request.
+    import json
+    with connect() as con:
+        cur = con.execute(
+            "INSERT OR IGNORE INTO device_events VALUES (?, ?, ?, ?, ?)",
+            (data.event_id, data.device_id, data.request_type,
+             json.dumps(data.payload), now())
+        )
+        inserted = cur.rowcount == 1
+        if inserted:
+            task_id = "TASK-" + uuid.uuid4().hex[:8].upper()
+            con.execute(
+                "INSERT INTO tasks VALUES (?, NULL, 'DEVICE_REQUEST', ?, 'OPEN', NULL, ?, ?)",
+                (task_id, f"{data.request_type} request from {data.device_id}", now(), now())
+            )
+            audit(con, "DEVICE", "DEVICE_EVENT_RECEIVED", data.event_id, data.device_id)
+    return {"event_id": data.event_id, "accepted": True, "duplicate": not inserted}
+
+
+@app.get("/knowledge")
+def knowledge(topic: str = "general"):
+    # Small approved synthetic knowledge base for the prototype.
+    records = {
+        "general": "This is a synthetic demonstration hospital. For urgent concerns, SAATHI routes you to hospital staff.",
+        "cardiology": "Cardiology appointments are available by booking. Follow only the preparation instructions confirmed by hospital staff.",
+        "laboratory": "Laboratory services are available on the demonstration schedule. Confirm test-specific preparation with staff.",
+        "preparation": "Preparation requirements depend on the specific test and clinician instructions. SAATHI will not invent fasting or medication advice.",
+    }
+    key = topic.lower()
+    return {"topic": key, "answer": records.get(key, "This information is not in the approved demo knowledge base. I can route your question to staff.")}
+
+================================================================================
+FILE: frontend/src/main.jsx
+================================================================================
+import React from "react";
+import { createRoot } from "react-dom/client";
+import App from "./App";
+import "./style.css";
+createRoot(document.getElementById("root")).render(<React.StrictMode><App /></React.StrictMode>);
+
+================================================================================
+FILE: frontend/src/App.jsx
+================================================================================
+import React, { useEffect, useState } from "react";
+const API = "http://127.0.0.1:8000";
+async function req(path, options={}) {
+  const r = await fetch(API + path, {headers:{"Content-Type":"application/json"}, ...options});
+  const data = await r.json();
+  if (!r.ok) throw new Error(data.detail || "Request failed");
+  return data;
+}
+export default function App() {
+  const [view,setView]=useState("reception");
+  const [name,setName]=useState(""); const [phone,setPhone]=useState("");
+  const [language,setLanguage]=useState("English"); const [patient,setPatient]=useState(null);
+  const [departments,setDepartments]=useState([]); const [department,setDepartment]=useState("Cardiology");
+  const [doctor,setDoctor]=useState("Dr. Meera Rao"); const [slots,setSlots]=useState([]);
+  const [slot,setSlot]=useState(""); const [notice,setNotice]=useState("");
+  const [tasks,setTasks]=useState([]); const [appointments,setAppointments]=useState([]);
+  const [transcript,setTranscript]=useState("Hello. I can help you register, book an appointment or reach hospital staff.");
+  const [listening,setListening]=useState(false);
+
+  async function refresh() {
+    try { const d=await req("/dashboard"); setTasks(d.tasks); setAppointments(d.appointments); } catch(e) {}
+  }
+  useEffect(()=>{req("/departments").then(setDepartments).catch(e=>setNotice(e.message)); refresh();},[]);
+  useEffect(()=>{if(doctor) req("/slots?doctor="+encodeURIComponent(doctor)).then(d=>{setSlots(d.slots);setSlot(d.slots[0]||"");}).catch(e=>setNotice(e.message));},[doctor]);
+  useEffect(()=>{const t=setInterval(refresh,4000);return()=>clearInterval(t);},[]);
+
+  async function register(e) {
+    e.preventDefault(); setNotice("");
+    try { const p=await req("/patients",{method:"POST",body:JSON.stringify({name,phone,language})}); setPatient(p); setNotice("Patient registered and demo identity verified: "+p.patient_id); }
+    catch(e){setNotice(e.message);}
+  }
+  async function book(e) {
+    e.preventDefault(); if(!patient){setNotice("Register a synthetic patient first.");return;}
+    try {const b=await req("/appointments",{method:"POST",body:JSON.stringify({patient_id:patient.patient_id,department,doctor,slot})});setNotice("Booking confirmed: "+b.appointment_id);refresh();}
+    catch(e){setNotice(e.message);}
+  }
+  async function urgent() {
+    try {const t=await req("/tasks",{method:"POST",body:JSON.stringify({patient_id:patient?.patient_id||null,kind:"URGENT_CONCERN",description:"Patient requested immediate human assistance. Staff review required."})});setNotice("Human handoff created: "+t.task_id);refresh();}
+    catch(e){setNotice(e.message);}
+  }
+  async function taskAction(task,status) {
+    try {await req("/tasks/"+task.id,{method:"PATCH",body:JSON.stringify({status,owner:"Demo staff",resolution:status==="RESOLVED"?"Assistance documented in demo.":null})});refresh();}
+    catch(e){setNotice(e.message);}
+  }
+  function speak(text) {
+    if(!("speechSynthesis" in window)){setNotice("Speech output unavailable in this browser.");return;}
+    const u=new SpeechSynthesisUtterance(text);u.lang=language==="Hindi"?"hi-IN":language==="Kannada"?"kn-IN":"en-IN";window.speechSynthesis.speak(u);
+  }
+  function listen() {
+    const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+    if(!SR){setNotice("Speech recognition is not available here. Use the text controls; try Chrome desktop.");return;}
+    const rec=new SR();rec.lang=language==="Hindi"?"hi-IN":language==="Kannada"?"kn-IN":"en-IN";rec.interimResults=false;
+    rec.onstart=()=>setListening(true);rec.onend=()=>setListening(false);
+    rec.onerror=()=>setNotice("Voice recognition failed. You can continue using the text controls.");
+    rec.onresult=e=>{const text=e.results[0][0].transcript;setTranscript(text);speak("I heard: "+text+". Please use the booking or staff assistance controls to complete your request.");};
+    rec.start();
+  }
+
+  return <div className="shell">
+    <header><div className="brand"><div className="mark">S</div><div><b>SAATHI</b><small>Hospital coordination, made accessible</small></div></div><div className="online"><i/> DEMO SYSTEM</div></header>
+    <nav><button className={view==="reception"?"active":""} onClick={()=>setView("reception")}>Patient Reception</button><button className={view==="command"?"active":""} onClick={()=>{setView("command");refresh();}}>Command Center</button></nav>
+    {view==="reception" ? <main>
+      <section className="hero"><div className="eyebrow">CODERED 2026 · VOICE-FIRST ACCESS</div><h1>Your hospital journey,<br/><em>coordinated.</em></h1><p>Register, arrange an appointment or connect with hospital staff.</p>
+        <div className="voicebox"><div className="voice-top"><span>SAATHI VOICE ASSISTANT</span><select value={language} onChange={e=>setLanguage(e.target.value)}><option>English</option><option>Hindi</option><option>Kannada</option></select></div><div className="microw"><button className={"mic "+(listening?"listening":"")} onClick={listen}>🎙</button><div><b>{listening?"Listening…":"Speak naturally"}</b><small>{transcript}</small></div></div><button className="textlink" onClick={()=>speak(transcript)}>▶ Hear response</button></div>
+      </section>
+      <div className="columns">
+        <section className="panel"><div className="panelhead"><span>01 / PATIENT ACCESS</span><h2>Get started</h2><p>Use synthetic details for this demonstration.</p></div>
+          <form onSubmit={register}><label>Patient name<input required minLength="2" value={name} onChange={e=>setName(e.target.value)} placeholder="e.g. Asha Rao"/></label><label>Phone number<input required value={phone} onChange={e=>setPhone(e.target.value)} placeholder="Demo phone number"/></label><button className="primary">Register & verify <span>→</span></button></form>
+          {patient&&<div className="success">✓ Verified demo patient · {patient.patient_id}</div>}
+        </section>
+        <section className="panel"><div className="panelhead"><span>02 / ONEVISIT</span><h2>Book an appointment</h2><p>Availability is checked against the shared database.</p></div>
+          <form onSubmit={book}><label>Department<select value={department} onChange={e=>{setDepartment(e.target.value);const d=departments.find(x=>x.name===e.target.value);if(d)setDoctor(d.doctors[0]);}}>{departments.map(d=><option key={d.name}>{d.name}</option>)}</select></label><label>Doctor<select value={doctor} onChange={e=>setDoctor(e.target.value)}>{(departments.find(d=>d.name===department)?.doctors||[doctor]).map(x=><option key={x}>{x}</option>)}</select></label><label>Available slot<select value={slot} onChange={e=>setSlot(e.target.value)}>{slots.map(s=><option key={s} value={s}>{new Date(s).toLocaleString()}</option>)}</select></label><button className="primary" disabled={!patient||!slot}>Confirm appointment <span>→</span></button></form>
+        </section>
+      </div>
+      <section className="urgent"><div><span>NEED IMMEDIATE HELP?</span><h3>Speak to a hospital staff member.</h3><p>Urgent concerns bypass routine booking and are routed for human review.</p></div><button onClick={urgent}>Request human help →</button></section>
+      {notice&&<div className="notice" role="status">{notice}<button onClick={()=>setNotice("")}>×</button></div>}
+      <footer>Prototype using synthetic data · Not for clinical use</footer>
+    </main> : <main>
+      <div className="dashhead"><div><div className="eyebrow">HOSPITAL OPERATIONS</div><h1>Command <em>Center.</em></h1><p>One operational view for appointments, assistance and accountability.</p></div><button className="refresh" onClick={refresh}>↻ Refresh</button></div>
+      <div className="stats"><div><small>ACTIVE BOOKINGS</small><b>{appointments.length}</b></div><div><small>OPEN REQUESTS</small><b>{tasks.filter(t=>t.status==="OPEN").length}</b></div><div><small>ACKNOWLEDGED</small><b>{tasks.filter(t=>t.status==="ACKNOWLEDGED").length}</b></div></div>
+      <section className="panel"><div className="panelhead"><span>01 / APPOINTMENTS & EXCEPTIONS</span><h2>Today's coordination queue</h2></div>{appointments.length?appointments.map(a=><div className="item" key={a.id}><div><b>{a.patient_name}</b><small>{a.department} · {a.doctor} · {new Date(a.slot).toLocaleString()}</small></div><span className="pill">{a.status}</span></div>):<p className="empty">No bookings yet. Create one in Patient Reception.</p>}</section>
+      <section className="panel"><div className="panelhead"><span>02 / CAREBRIDGE</span><h2>Assistance & staff ownership</h2><p>Received, acknowledged and resolved are separate states.</p></div>{tasks.length?tasks.map(t=><div className="item task" key={t.id}><div><b>{t.kind.replaceAll("_"," ")}</b><small>{t.description}<br/>{t.id} · Owner: {t.owner||"Unassigned"}</small></div><div className="actions"><span className={"pill "+t.status.toLowerCase()}>{t.status}</span>{t.status==="OPEN"&&<button onClick={()=>taskAction(t,"ACKNOWLEDGED")}>Acknowledge</button>}{t.status==="ACKNOWLEDGED"&&<button onClick={()=>taskAction(t,"RESOLVED")}>Resolve</button>}</div></div>):<p className="empty">No assistance requests yet.</p>}</section>
+      <section className="panel"><div className="panelhead"><span>03 / AUDIT</span><h2>Recent system events</h2></div><p className="empty">Audit events are persisted by the backend and can be inspected at <a href="http://127.0.0.1:8000/docs" target="_blank">API docs</a>.</p></section>
+      {notice&&<div className="notice">{notice}</div>}<footer>Staff actions update the same backend records used by Patient Reception.</footer>
+    </main>}
+  </div>;
+}
+
+================================================================================
+FILE: frontend/src/style.css
+================================================================================
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;1,600&display=swap');
+:root{font-family:'DM Sans',sans-serif;color:#172d35;background:#f5f4ef;font-synthesis:none}*{box-sizing:border-box}body{margin:0}.shell{max-width:1180px;margin:auto;min-height:100vh;background:#fbfaf7;box-shadow:0 0 60px #18323a0b}header{height:78px;padding:0 6%;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #e8e5dc}.brand{display:flex;gap:12px;align-items:center}.mark{width:38px;height:38px;background:#183c49;color:#fff;border-radius:12px;display:grid;place-items:center;font-family:Georgia;font-size:22px}.brand b{letter-spacing:2px;font-size:15px}.brand small{display:block;color:#7b8989;font-size:11px;margin-top:3px}.online{font-size:10px;letter-spacing:1.4px;color:#61716e}.online i{display:inline-block;width:7px;height:7px;background:#2c9a72;border-radius:50%;margin-right:7px}nav{display:flex;gap:8px;padding:14px 6%;border-bottom:1px solid #eeeae1}button,select,input{font:inherit}nav button,.refresh{border:0;background:transparent;padding:10px 15px;border-radius:8px;color:#6a7775;cursor:pointer;font-size:13px}nav button.active{background:#e8efeb;color:#173e46;font-weight:700}main{padding:45px 6% 28px}.hero{max-width:730px;margin:12px auto 42px;text-align:center}.eyebrow,.panelhead>span{font-size:10px;letter-spacing:1.8px;color:#9b7253;font-weight:700}.hero h1,.dashhead h1{font-family:'Playfair Display',serif;font-size:49px;line-height:1.1;font-weight:600;margin:14px 0}.hero h1 em,.dashhead h1 em{color:#b17c59}.hero>p,.dashhead p{color:#778481;font-size:14px}.voicebox{margin:28px auto 0;max-width:630px;background:#173c49;color:white;padding:20px 24px;border-radius:15px;text-align:left;box-shadow:0 14px 35px #173c4920}.voice-top{display:flex;justify-content:space-between;align-items:center;color:#b8c8c7;font-size:10px;letter-spacing:1.2px}.voice-top select{background:#284e59;color:white;border:1px solid #52717a;border-radius:6px;padding:6px}.microw{display:flex;align-items:center;gap:18px;margin:19px 0}.mic{border:0;background:#e8b98d;width:52px;height:52px;border-radius:50%;font-size:22px;cursor:pointer}.mic.listening{box-shadow:0 0 0 8px #e8b98d35}.microw b{font-size:14px}.microw small{display:block;color:#c4d0ce;margin-top:5px;line-height:1.5}.textlink{border:0;background:transparent;color:#e8c29f;padding:0;font-size:12px;cursor:pointer}.columns{display:grid;grid-template-columns:1fr 1fr;gap:18px}.panel{background:#fff;border:1px solid #eae8e1;border-radius:13px;padding:23px;margin-bottom:18px}.panelhead{margin-bottom:20px}.panelhead h2{font-family:'Playfair Display',serif;font-size:24px;margin:7px 0}.panelhead p{font-size:12px;color:#87918e;margin:0}form{display:grid;gap:13px}label{font-size:11px;color:#536460;font-weight:700;display:grid;gap:7px}input,form select{border:1px solid #e2e5df;background:#fbfcfa;border-radius:7px;padding:11px;color:#253b40;font-size:13px;min-width:0}.primary{background:#b57d58;color:white;border:0;padding:13px 15px;border-radius:7px;text-align:left;font-size:12px;font-weight:700;cursor:pointer;margin-top:4px}.primary span{float:right}.primary:disabled{opacity:.45;cursor:not-allowed}.success{font-size:11px;color:#237451;background:#eaf5ee;padding:10px;border-radius:6px;margin-top:13px}.urgent{margin-top:2px;padding:20px 23px;border-radius:12px;background:#f3ece4;display:flex;align-items:center;justify-content:space-between;gap:20px}.urgent span{font-size:9px;letter-spacing:1.4px;color:#a16c49;font-weight:700}.urgent h3{font-family:'Playfair Display',serif;margin:5px 0;font-size:19px}.urgent p{font-size:11px;color:#7e8580;margin:0}.urgent button{border:1px solid #b57d58;background:transparent;color:#895a3d;border-radius:7px;padding:12px 14px;font-size:11px;white-space:nowrap;cursor:pointer}.notice{position:sticky;bottom:12px;margin:15px auto 0;background:#183c49;color:white;border-radius:8px;padding:13px 16px;font-size:12px;max-width:700px;box-shadow:0 8px 25px #183c4930}.notice button{float:right;background:none;border:0;color:white;font-size:18px;cursor:pointer}footer{text-align:center;color:#a1aaa5;font-size:10px;padding:30px 0 8px}.dashhead{display:flex;justify-content:space-between;align-items:center;margin:10px 0 30px}.dashhead h1{font-size:42px}.refresh{border:1px solid #dfe4dd}.stats{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px}.stats div{background:#edf1ed;padding:17px;border-radius:10px}.stats small{display:block;color:#71807b;font-size:9px;letter-spacing:1px}.stats b{display:block;font-size:26px;margin-top:6px}.item{display:flex;align-items:center;justify-content:space-between;gap:15px;border-top:1px solid #eff0eb;padding:14px 0}.item b{font-size:13px}.item small{display:block;color:#7d8984;font-size:11px;margin-top:5px;line-height:1.5}.pill{font-size:9px;letter-spacing:.7px;padding:6px 8px;border-radius:20px;background:#edf1ed;color:#536b61;white-space:nowrap}.pill.open{background:#fff0e2;color:#9b5d30}.pill.acknowledged{background:#e9effb;color:#49628e}.actions{display:flex;align-items:center;gap:8px}.actions button{border:1px solid #d9e2dc;background:#fff;border-radius:6px;padding:7px 9px;font-size:10px;cursor:pointer;color:#34584b}.empty{font-size:12px;color:#8a9690;padding:12px 0}.empty a{color:#9a684a}@media(max-width:720px){main{padding:30px 5%}.columns{grid-template-columns:1fr}.hero h1{font-size:39px}.urgent{align-items:flex-start;flex-direction:column}.dashhead h1{font-size:34px}.stats{gap:7px}.stats div{padding:12px}.stats b{font-size:21px}.item.task{align-items:flex-start;flex-direction:column}.actions{width:100%;justify-content:flex-end}}
